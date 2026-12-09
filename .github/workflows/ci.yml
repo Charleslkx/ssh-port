@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check syntax and lint
+        run: |
+          for script in ssh-port.sh tests/run_tests.sh tests/linux_integration.sh; do
+            bash -n "$script"
+          done
+          shellcheck -x -S style ssh-port.sh tests/run_tests.sh tests/linux_integration.sh
+      - name: Run simulations
+        run: bash tests/run_tests.sh
+
+  service-integration:
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'debian:12']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSH
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq openssh-server iproute2
+      - name: Exercise the real service entry points
+        run: SSH_PORT_INTEGRATION=1 bash tests/linux_integration.sh service
+
+  socket-and-firewall-integration:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [socket, firewall]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSH and firewall tools
+        run: |
+          sudo -n apt-get update -qq
+          sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server openssl iproute2 ufw nftables
+      - name: Exercise real systemd and firewall behavior
+        env:
+          INTEGRATION_MODE: ${{ matrix.mode }}
+        run: sudo -n SSH_PORT_INTEGRATION=1 bash tests/linux_integration.sh "$INTEGRATION_MODE"
