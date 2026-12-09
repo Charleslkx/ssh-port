@@ -109,18 +109,11 @@ exec /usr/sbin/service "$@"
 EOF
         chmod +x "${tmp}/shim/service"
     fi
-    cat > "${tmp}/shim/timeout" <<'EOF'
-#!/usr/bin/env bash
-/usr/bin/timeout "$@" 2>>"${SSH_PORT_CI_FAILURE}.probe-errors"
-EOF
-    chmod +x "${tmp}/shim/timeout"
     failure_status=0
-    SSH_PORT_CI_FAILURE="${tmp}/failure" PATH="${tmp}/shim:${PATH}" BASH_XTRACEFD=3 \
-        bash -x "${script}" --ports 2300 3>"${tmp}/apply-trace" || failure_status=$?
+    SSH_PORT_CI_FAILURE="${tmp}/failure" PATH="${tmp}/shim:${PATH}" \
+        bash "${script}" --ports 2300 || failure_status=$?
     if [[ "${failure_status}" -ne 1 || ! -e "${tmp}/failure" || -e /var/backups/ssh-port-setup/pending ]]; then
         printf 'Failure injection (%s) exited with status %s\n' "${manager}" "${failure_status}" >&2
-        if [[ -s "${tmp}/failure.probe-errors" ]]; then cat "${tmp}/failure.probe-errors" >&2; fi
-        tail -n 225 "${tmp}/apply-trace" >&2
         return 1
     fi
     banner 127.0.0.1 22

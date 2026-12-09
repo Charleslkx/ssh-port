@@ -810,7 +810,8 @@ probe_ssh_banner() {
     local banner=""
     if [[ -n "${2:-}" ]]; then
         probe_ssh_banner_once "$2" "${port}"
-        return
+        # A bare return can reuse the failed command's status in an EXIT trap.
+        return "$?"
     fi
 
     if banner="$(probe_ssh_banner_once "127.0.0.1" "${port}")"; then
