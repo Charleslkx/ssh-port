@@ -50,6 +50,17 @@ banner() {
     [[ "${line}" == SSH-* ]]
 }
 
+wait_for_banner() {
+    local deadline=$(( SECONDS + 5 ))
+    until banner "$@"; do
+        if (( SECONDS >= deadline )); then
+            printf 'Timed out waiting for SSH listener at %s:%s\n' "$1" "$2" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
 assert_closed() {
     if banner "$@"; then
         printf 'Unexpected SSH listener at %s:%s\n' "$1" "$2" >&2
@@ -143,7 +154,7 @@ case "${mode}" in
         check_apply_failure service
         printf 'Port 2200\n' > /etc/ssh/sshd_config.d/10-integration-port.conf
         service ssh reload
-        banner 127.0.0.1 2200
+        wait_for_banner 127.0.0.1 2200
         bash "${script}" --ports 2300
         banner 127.0.0.1 2200
         banner 127.0.0.1 2300
