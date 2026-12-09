@@ -299,7 +299,9 @@ make_temp_file() {
 cleanup_temp_files() {
     local f
     for f in "${TEMP_FILES[@]+"${TEMP_FILES[@]}"}"; do
-        [[ -n "${f}" && -e "${f}" ]] && rm -f "${f}" 2>/dev/null || true
+        if [[ -n "${f}" && -e "${f}" ]]; then
+            rm -f -- "${f}" 2>/dev/null || true
+        fi
     done
     TEMP_FILES=()
 }
@@ -447,7 +449,9 @@ detect_sshd_binary() {
 }
 
 sshd_socket_runtime_missing() {
-    [[ "${SSH_MODE}" == socket && ! -e "${SSHD_RUNTIME_DIR}" && ! -L "${SSHD_RUNTIME_DIR}" ]] || return 1
+    # The daemon's diagnostic describes the state when it ran. The service can
+    # create the runtime directory between that check and this one.
+    [[ "${SSH_MODE}" == socket ]] || return 1
     [[ "$1" == "Missing privilege separation directory: ${SSHD_RUNTIME_DIR}" ||
        ( "${SSHD_RUNTIME_DIR}" == /run/sshd && "$1" == "Missing privilege separation directory: /var/run/sshd" ) ]]
 }
@@ -2098,7 +2102,8 @@ restore_ssh_service() {
 
 perform_rollback() {
     local backup_dir="$1" reason="$2"
-    local status=0 ssh_files_ok=1 index target before after endpoints binding
+    local status=0 ssh_files_ok=1 ssh_verified=0 index target before after endpoints binding original_endpoints
+    original_endpoints="$(printf '%s\n' "${SSH_ORIGINAL_BINDINGS[@]}" | sort -u)"
     log_warn "Rolling back (${reason}) from ${backup_dir}"
     for (( index=${#FILE_INTENTS[@]}-1; index>=0; index-- )); do
         IFS=$'\t' read -r target before after <<< "${FILE_INTENTS[index]}"
@@ -2113,7 +2118,15 @@ perform_rollback() {
     done
     rollback_firewall || status=3
     if (( ssh_files_ok && SSH_RELOAD_STARTED )); then
-        if ! detect_sshd_binary || ! validate_sshd_config || ! restore_ssh_service; then
+        if ! detect_sshd_binary || ! validate_sshd_config; then
+            log_error "Could not restore the SSH service"
+            status=3
+        elif [[ "${SSH_MODE}" == sysv ]] && endpoints="$(ssh_listening_endpoints)" &&
+             [[ "${endpoints}" == "${original_endpoints}" ]] &&
+             verify_ssh_ports "${ORIGINAL_PORTS[@]}"; then
+            # Reload and restart can both fail before signalling the running daemon.
+            ssh_verified=1
+        elif ! restore_ssh_service; then
             log_error "Could not restore the SSH service"
             status=3
         fi
@@ -2121,14 +2134,14 @@ perform_rollback() {
     if (( ssh_files_ok && SSH_MANAGER_CHANGED && ! SSH_RELOAD_STARTED )); then
         systemctl daemon-reload </dev/null || status=3
     fi
-    if [[ "${SSH_SERVICE_WAS_ACTIVE}" == true || "${SSH_MODE}" == sysv ]]; then
+    if (( ! ssh_verified )) && [[ "${SSH_SERVICE_WAS_ACTIVE}" == true || "${SSH_MODE}" == sysv ]]; then
         verify_ssh_ports "${ORIGINAL_PORTS[@]}" || status=3
     fi
     endpoints="$(ssh_listening_endpoints)" || status=3
     for binding in "${SSH_ORIGINAL_BINDINGS[@]}"; do
         grep -Fxq -- "${binding}" <<< "${endpoints}" || status=3
     done
-    if [[ "${endpoints}" != "$(printf '%s\n' "${SSH_ORIGINAL_BINDINGS[@]}" | sort -u)" ]]; then
+    if [[ "${endpoints}" != "${original_endpoints}" ]]; then
         log_error "SSH listeners differ from the saved state."
         status=3
     fi

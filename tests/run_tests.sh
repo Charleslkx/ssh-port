@@ -205,7 +205,8 @@ if ! parse_file "${cfg}"; then
     exit 1
 fi
 
-if [[ "${mode}" != G && -e "${SANDBOX}/state/missing_runtime" && ! -d "${SANDBOX}/run/sshd" && "${MOCK_ALLOW_MISSING_RUNTIME:-0}" != 1 ]]; then
+if [[ "${mode}" == t && "${MOCK_REPORT_MISSING_RUNTIME:-0}" == 1 ]] ||
+   [[ "${mode}" != G && -e "${SANDBOX}/state/missing_runtime" && ! -d "${SANDBOX}/run/sshd" && "${MOCK_ALLOW_MISSING_RUNTIME:-0}" != 1 ]]; then
     printf 'Missing privilege separation directory: %s/run/sshd\n' "${SANDBOX}" >&2
     exit 255
 fi
@@ -668,6 +669,7 @@ test_01_port_validation() {
 test_02_pipe_safety() {
     # Full pipe --help works
     local out
+    # shellcheck disable=SC2002
     out="$(cat "${TARGET_SCRIPT}" | "${BASH}" -s -- --help)"
     assert_contains "${out}" "ssh-port-setup" "piped --help must execute cleanly"
 
@@ -1221,6 +1223,13 @@ test_socket_merge_and_dry_run() {
     run_ssh_port --dry-run > "${sb}/result" 2>&1
     assert_file_not_exists "${SSHD_RUNTIME_DIR}"
     assert_file_not_exists "${sb}/state/banner_probes"
+    mkdir "${SSHD_RUNTIME_DIR}"
+    MOCK_REPORT_MISSING_RUNTIME=1 run_ssh_port --dry-run > "${sb}/result" 2>&1 || {
+        cat "${sb}/result" >&2
+        return 1
+    }
+    assert_file_not_exists "${sb}/state/banner_probes"
+    rmdir "${SSHD_RUNTIME_DIR}"
     run_ssh_port > "${sb}/result" 2>&1
     assert_file_not_exists "${SYSTEMD_SOCKET_DROPIN_DIR}/${SYSTEMD_SOCKET_DROPIN_NAME}"
     assert_file_contains "${sb}/state/generated_socket" '^ListenStream=22$'
@@ -1230,6 +1239,34 @@ test_socket_merge_and_dry_run() {
     rm -f "${sb}/state/banner_probes"
     run_ssh_port --dry-run > "${sb}/result" 2>&1
     assert_file_not_exists "${sb}/state/banner_probes"
+}
+
+test_sysv_preserves_untouched_listener_on_rollback() {
+    local sb rc=0
+    sb="$(mktemp -d "${TMPDIR:-/tmp}/sb-sysv-rollback.XXXXXX")"
+    trap 'rm -rf "${sb}"' RETURN
+    setup_sandbox "${sb}"
+    load_script_in_sandbox "${sb}"
+    rmdir "${SYSTEMD_RUN_DIR}"
+    SSH_PID_FILE="${sb}/run/sshd.pid"
+    printf '100\n' > "${SSH_PID_FILE}"
+    cat > "${sb}/bin/service" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == 'ssh reload' ]] || exit 1
+if [[ ! -e "${TEST_SANDBOX}/failed-reload" ]]; then
+    touch "${TEST_SANDBOX}/failed-reload"
+    exit 1
+fi
+# Model a redundant reload that reports success but loses the listener.
+: > "${TEST_SANDBOX}/state/listening_ports"
+EOF
+    chmod +x "${sb}/bin/service"
+    run_ssh_port --ports 2300 > "${sb}/result" 2>&1 || rc=$?
+    assert_eq 1 "${rc}" "failed apply must return its original status"
+    assert_file_exists "${sb}/failed-reload"
+    assert_file_not_exists "${SSHD_CONFIG_D_DIR}/${SSHD_DROPIN_NAME}"
+    assert_eq 22 "$(cat "${sb}/state/listening_ports")" "the original listener must remain online"
+    assert_file_not_exists "${BACKUP_BASE_DIR}/pending"
 }
 
 test_ufw_existing_rule_ownership() {
@@ -1434,6 +1471,7 @@ main() {
     run_test "Transaction lock and interruption before ordinary preflight" test_transaction_lock_and_interruption
     run_test "TERM during apply and manual rollback" test_signal_status_during_recovery
     run_test "Socket generator and passive dry-run" test_socket_merge_and_dry_run
+    run_test "SysV rollback preserves the untouched listener" test_sysv_preserves_untouched_listener_on_rollback
     run_test "UFW preserves preexisting address-family rules" test_ufw_existing_rule_ownership
     run_test "firewalld applies and restores each configuration layer" test_firewalld_runtime_and_permanent
     run_test "nftables recovery preserves unrelated rules atomically" test_nft_atomic_rollback

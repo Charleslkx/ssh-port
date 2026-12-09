@@ -4,7 +4,7 @@ set -Eeuo pipefail
 script="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/ssh-port.sh"
 mode="${1:-}"
 if [[ "${SSH_PORT_INTEGRATION:-}" != 1 || "${EUID}" -ne 0 || "$(uname -s)" != Linux ||
-      ! "${mode}" =~ ^(service|socket|firewall)$ ]]; then
+      ! "${mode}" =~ ^(service|socket|firewall|nftables)$ ]]; then
     printf '%s\n' 'Use SSH_PORT_INTEGRATION=1 as root in a disposable Linux test environment.' >&2
     exit 2
 fi
@@ -51,18 +51,24 @@ assert_closed() {
     fi
 }
 
+run_piped() {
+    # Exercise the same stdin pipe used by the unattended installer.
+    # shellcheck disable=SC2002
+    cat "${script}" | bash -s -- "$@"
+}
+
 check_apply() {
     local selected mode_output
     bash "${script}" --dry-run
     [[ ! -e /var/backups/ssh-port-setup/latest ]]
-    cat "${script}" | bash
+    run_piped
     for selected in 22 2222 8022; do banner 127.0.0.1 "${selected}"; done
-    mode_output="$(cat "${script}" | bash 2>&1)"
+    mode_output="$(run_piped 2>&1)"
     [[ "${mode_output}" == *"Already converged"* ]]
 }
 
 check_rollback() {
-    cat "${script}" | bash -s -- --rollback
+    run_piped --rollback
     banner 127.0.0.1 22
     assert_closed 127.0.0.1 2222
     assert_closed 127.0.0.1 8022
@@ -104,6 +110,20 @@ EOF
     [[ ! -e /var/backups/ssh-port-setup/pending ]]
     banner 127.0.0.1 22
     assert_closed 127.0.0.1 2300
+}
+
+setup_firewall_network() {
+    systemctl disable --now ssh.socket
+    systemctl start ssh.service
+    namespace=sshport-ci
+    ip netns add "${namespace}"
+    ip link add sshport-ci type veth peer name sshport-peer
+    ip link set sshport-peer netns "${namespace}"
+    ip address add 198.18.0.1/30 dev sshport-ci
+    ip link set sshport-ci up
+    ip -n "${namespace}" address add 198.18.0.2/30 dev sshport-peer
+    ip -n "${namespace}" link set sshport-peer up
+    peer=(ip netns exec "${namespace}")
 }
 
 case "${mode}" in
@@ -150,17 +170,7 @@ case "${mode}" in
         ssh -S "${tmp}/control" -O check sshport-ci@127.0.0.1
         ;;
     firewall)
-        systemctl disable --now ssh.socket
-        systemctl start ssh.service
-        namespace=sshport-ci
-        ip netns add "${namespace}"
-        ip link add sshport-ci type veth peer name sshport-peer
-        ip link set sshport-peer netns "${namespace}"
-        ip address add 198.18.0.1/30 dev sshport-ci
-        ip link set sshport-ci up
-        ip -n "${namespace}" address add 198.18.0.2/30 dev sshport-peer
-        ip -n "${namespace}" link set sshport-peer up
-        peer=(ip netns exec "${namespace}")
+        setup_firewall_network
         ufw allow 22/tcp comment 'ci baseline'
         ufw --force enable
         check_apply
@@ -174,6 +184,9 @@ case "${mode}" in
         assert_closed 198.18.0.1 2301 "${peer[@]}"
         iptables -D ufw-before-input -p tcp --dport 2301 -j DROP
         ufw --force disable
+        ;;
+    nftables)
+        setup_firewall_network
         cp -a /etc/nftables.conf "${tmp}/nft-config"
         cat > /etc/nftables.conf <<'EOF'
 table inet sshport_ci {

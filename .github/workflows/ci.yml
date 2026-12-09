@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [socket, firewall]
+        mode: [socket, firewall, nftables]
     steps:
       - uses: actions/checkout@v4
       - name: Install OpenSSH and firewall tools
