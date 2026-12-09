@@ -16,6 +16,13 @@ nft_fixture=0
 failure_status=0
 cleanup() {
     local status=$?
+    if (( status )); then
+        ss -H -tlnp >&2 || true
+        if [[ "${mode}" == socket ]]; then
+            journalctl --no-pager -n 30 -u ssh.service -u ssh.socket >&2 || true
+        fi
+        cat /var/log/ssh-port-setup.log >&2 2>/dev/null || true
+    fi
     if [[ -e "${tmp}/nft-config" ]]; then cp -a "${tmp}/nft-config" /etc/nftables.conf; fi
     if (( nft_fixture )); then nft delete table inet sshport_ci 2>/dev/null || true; fi
     if [[ -n "${namespace}" ]]; then
@@ -27,7 +34,6 @@ cleanup() {
         userdel -r sshport-ci 2>/dev/null || true
     fi
     rm -rf -- "${tmp}"
-    if (( status )); then cat /var/log/ssh-port-setup.log >&2 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 
@@ -103,11 +109,20 @@ exec /usr/sbin/service "$@"
 EOF
         chmod +x "${tmp}/shim/service"
     fi
+    cat > "${tmp}/shim/timeout" <<'EOF'
+#!/usr/bin/env bash
+/usr/bin/timeout "$@" 2>>"${SSH_PORT_CI_FAILURE}.probe-errors"
+EOF
+    chmod +x "${tmp}/shim/timeout"
     failure_status=0
-    SSH_PORT_CI_FAILURE="${tmp}/failure" PATH="${tmp}/shim:${PATH}" \
-        bash "${script}" --ports 2300 || failure_status=$?
-    [[ "${failure_status}" -eq 1 && -e "${tmp}/failure" ]]
-    [[ ! -e /var/backups/ssh-port-setup/pending ]]
+    SSH_PORT_CI_FAILURE="${tmp}/failure" PATH="${tmp}/shim:${PATH}" BASH_XTRACEFD=3 \
+        bash -x "${script}" --ports 2300 3>"${tmp}/apply-trace" || failure_status=$?
+    if [[ "${failure_status}" -ne 1 || ! -e "${tmp}/failure" || -e /var/backups/ssh-port-setup/pending ]]; then
+        printf 'Failure injection (%s) exited with status %s\n' "${manager}" "${failure_status}" >&2
+        if [[ -s "${tmp}/failure.probe-errors" ]]; then cat "${tmp}/failure.probe-errors" >&2; fi
+        tail -n 225 "${tmp}/apply-trace" >&2
+        return 1
+    fi
     banner 127.0.0.1 22
     assert_closed 127.0.0.1 2300
 }

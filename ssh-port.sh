@@ -449,11 +449,11 @@ detect_sshd_binary() {
 }
 
 sshd_socket_runtime_missing() {
-    # The daemon's diagnostic describes the state when it ran. The service can
-    # create the runtime directory between that check and this one.
+    # Command substitution removes LF, but OpenSSH can log a trailing CRLF.
+    local diagnostic="${1%$'\r'}"
     [[ "${SSH_MODE}" == socket ]] || return 1
-    [[ "$1" == "Missing privilege separation directory: ${SSHD_RUNTIME_DIR}" ||
-       ( "${SSHD_RUNTIME_DIR}" == /run/sshd && "$1" == "Missing privilege separation directory: /var/run/sshd" ) ]]
+    [[ "${diagnostic}" == "Missing privilege separation directory: ${SSHD_RUNTIME_DIR}" ||
+       ( "${SSHD_RUNTIME_DIR}" == /run/sshd && "${diagnostic}" == "Missing privilege separation directory: /var/run/sshd" ) ]]
 }
 
 validate_sshd_config() {

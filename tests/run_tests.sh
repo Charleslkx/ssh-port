@@ -207,7 +207,7 @@ fi
 
 if [[ "${mode}" == t && "${MOCK_REPORT_MISSING_RUNTIME:-0}" == 1 ]] ||
    [[ "${mode}" != G && -e "${SANDBOX}/state/missing_runtime" && ! -d "${SANDBOX}/run/sshd" && "${MOCK_ALLOW_MISSING_RUNTIME:-0}" != 1 ]]; then
-    printf 'Missing privilege separation directory: %s/run/sshd\n' "${SANDBOX}" >&2
+    printf 'Missing privilege separation directory: %s/run/sshd\r\n' "${SANDBOX}" >&2
     exit 255
 fi
 
