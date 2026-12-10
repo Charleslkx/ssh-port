@@ -49,6 +49,7 @@ FORCE_ROOT_CHECK=1
 MODE="apply" # apply | rollback
 DRY_RUN=0
 RAW_PORTS=""
+PORTS_EXPLICIT=0
 ROLLBACK_TARGET=""
 
 LOG_ENABLED=0
@@ -85,6 +86,7 @@ reset_state() {
     MODE="apply"
     DRY_RUN=0
     RAW_PORTS="${DEFAULT_PORTS}"
+    PORTS_EXPLICIT=0
     ROLLBACK_TARGET=""
 
     LOG_ENABLED=0
@@ -215,10 +217,12 @@ parse_args() {
             --ports)
                 [[ $# -ge 2 ]] || { log_error "--ports requires a value"; exit 2; }
                 RAW_PORTS="$2"
+                PORTS_EXPLICIT=1
                 shift 2
                 ;;
             --ports=*)
                 RAW_PORTS="${1#*=}"
+                PORTS_EXPLICIT=1
                 shift
                 ;;
             --dry-run)
@@ -664,6 +668,48 @@ get_external_declared_sshd_ports() {
     printf '%s\n' "${ports_raw}" | awk '/^[0-9]+$/ { print $1 }' | sort -nu
 }
 
+get_managed_block_ports() {
+    awk -v begin="${MANAGED_BEGIN}" -v end="${MANAGED_END}" '
+        $0 == begin { if (started++) bad=1; inside=1; next }
+        $0 == end { if (!inside) bad=1; inside=0; next }
+        inside && $0 !~ /^Port [0-9]+$/ { bad=1; next }
+        inside { print $2 }
+        END { exit(bad || inside) }
+    ' "${SSHD_CONFIG_FILE}"
+}
+
+use_managed_port_subset() {
+    local declared="$1" managed port has_target=0
+    local retained_ports=()
+    if [[ "${SSHD_STRATEGY}" == dropin ]]; then
+        local path="${SSHD_CONFIG_D_DIR}/${SSHD_DROPIN_NAME}"
+        is_managed_dropin "${path}" Port || return 1
+        managed="$(awk '$1 == "Port" { print $2 }' "${path}")" || return 1
+    else
+        managed="$(get_managed_block_ports)" || return 1
+    fi
+
+    # Port 22 can be recorded by an earlier run to preserve the OpenSSH default.
+    while IFS= read -r port; do
+        [[ -n "${port}" ]] || continue
+        array_contains "${port}" "${ORIGINAL_PORTS[@]}" || return 1
+        if array_contains "${port}" "${TARGET_PORTS[@]}"; then
+            has_target=1
+        elif [[ "${port}" != 22 ]]; then
+            return 1
+        fi
+    done <<< "${managed}"
+    (( has_target )) || return 1
+
+    for port in "${TARGET_PORTS[@]}"; do
+        if array_contains "${port}" "${ORIGINAL_PORTS[@]}" || grep -Fxq -- "${port}" <<< "${declared}"; then
+            retained_ports+=("${port}")
+        fi
+    done
+    (( ${#retained_ports[@]} < ${#TARGET_PORTS[@]} )) || return 1
+    TARGET_PORTS=("${retained_ports[@]}")
+}
+
 compute_ports_plan() {
     local p binding output declared
     output="$(ssh_listening_endpoints)" || return 1
@@ -684,6 +730,9 @@ compute_ports_plan() {
         done
     fi
     declared="$(get_sshd_effective_ports)" || return 1
+    if (( ! PORTS_EXPLICIT )) && use_managed_port_subset "${declared}"; then
+        log_info "Using existing managed SSH port subset."
+    fi
     output="$(printf '%s\n' "${ORIGINAL_PORTS[@]}" "${TARGET_PORTS[@]}" "${declared}" |
         awk '/^[0-9]+$/' | sort -nu)" || return 1
     mapfile -t DESIRED_PORTS <<< "${output}"
@@ -1859,12 +1908,7 @@ apply_sshd_config() {
         replace_managed_file "${dropin_path}" "${tmp_dropin}" || return 1
         log_info "Wrote SSH drop-in config: ${dropin_path}"
     else
-        if ! awk -v begin="${MANAGED_BEGIN}" -v end="${MANAGED_END}" '
-            $0 == begin { if (started++) bad=1; inside=1; next }
-            $0 == end { if (!inside) bad=1; inside=0; next }
-            inside && $0 !~ /^Port [0-9]+$/ { bad=1 }
-            END { exit(bad || inside) }
-        ' "${SSHD_CONFIG_FILE}"; then
+        if ! get_managed_block_ports >/dev/null; then
             log_error "The managed SSH config block has unfamiliar contents or markers."
             return 1
         fi
@@ -2242,7 +2286,7 @@ print_dry_run_plan() {
     log_dry_run "  SSH mode            : ${SSH_MODE}"
     log_dry_run "  SSH config strategy : ${SSHD_STRATEGY}"
     log_dry_run "  Current SSH ports   : $(join_by ', ' "${ORIGINAL_PORTS[@]}")"
-    log_dry_run "  Target ports to add : $(join_by ', ' "${TARGET_PORTS[@]}")"
+    log_dry_run "  Target SSH ports    : $(join_by ', ' "${TARGET_PORTS[@]}")"
     log_dry_run "  Resulting SSH ports : $(join_by ', ' "${DESIRED_PORTS[@]}")"
     log_dry_run "  Firewall backend    : ${FIREWALL_BACKEND}"
     if [[ "${#FW_PORTS_TO_ADD[@]}" -gt 0 ]]; then
@@ -2324,7 +2368,7 @@ run_apply_mode() {
         return
     fi
     if check_already_converged; then
-        log_info "Already converged: SSH ports [$(join_by ', ' "${DESIRED_PORTS[@]}")]."
+        log_info "Already converged. Current SSH ports: $(join_by ', ' "${ORIGINAL_PORTS[@]}")"
         return 0
     fi
 

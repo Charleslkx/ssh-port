@@ -31,6 +31,8 @@ url='https://raw.githubusercontent.com/OWNER/REPO/COMMIT_SHA/ssh-port.sh'
 
 已有 root 权限时，可省略 `sudo -n`。
 
+默认运行会保留脚本已管理且正在监听的默认端口子集。验证通过后返回 `0`，并列出当前 SSH 监听端口。显式传入 `--ports` 可追加指定端口。
+
 ---
 
 ## 2. 支持范围

@@ -868,6 +868,46 @@ test_09_idempotent_rerun() {
     assert_eq "${ufw_count_before}" "${ufw_count_after}" "idempotent rerun should not duplicate UFW rules"
 }
 
+test_default_preserves_managed_port_subset() {
+    local sb backup
+    sb="$(mktemp -d "${TMPDIR:-/tmp}/sb-subset.XXXXXX")"
+    trap 'rm -rf "${sb}"' RETURN
+    setup_sandbox "${sb}"
+    load_script_in_sandbox "${sb}"
+    printf 'active\n' > "${sb}/state/ufw_status"
+    run_ssh_port --ports 2222 > "${sb}/result" 2>&1
+    backup="$(readlink "${BACKUP_BASE_DIR}/latest")"
+    printf 'LISTEN 0 128 0.0.0.0:8022 0.0.0.0:* users:(("nginx",pid=999,fd=6))\n' > "${sb}/state/conflicts"
+
+    run_ssh_port --dry-run > "${sb}/result" 2>&1 || { cat "${sb}/result" >&2; return 1; }
+    assert_file_contains "${sb}/result" 'Resulting SSH ports +: 22, 2222$'
+    run_ssh_port > "${sb}/result" 2>&1 || { cat "${sb}/result" >&2; return 1; }
+    assert_file_contains "${sb}/result" 'Already converged.*Current SSH ports: 22, 2222$'
+    assert_eq "${backup}" "$(readlink "${BACKUP_BASE_DIR}/latest")"
+    assert_file_not_contains "${SSHD_CONFIG_D_DIR}/${SSHD_DROPIN_NAME}" '^Port 8022$'
+    assert_file_not_contains "${sb}/state/ufw_rules" '8022/tcp'
+
+    : > "${sb}/state/conflicts"
+    run_ssh_port --ports=2222,8022 > "${sb}/result" 2>&1
+    assert_file_contains "${sb}/state/listening_ports" '^8022$'
+}
+
+test_default_preserves_legacy_port_subset() {
+    local sb backup
+    sb="$(mktemp -d "${TMPDIR:-/tmp}/sb-legacy-subset.XXXXXX")"
+    trap 'rm -rf "${sb}"' RETURN
+    setup_sandbox "${sb}"
+    load_script_in_sandbox "${sb}"
+    printf 'Port 22\n' > "${SSHD_CONFIG_FILE}"
+    run_ssh_port --ports 8022 > "${sb}/result" 2>&1
+    backup="$(readlink "${BACKUP_BASE_DIR}/latest")"
+
+    run_ssh_port > "${sb}/result" 2>&1
+    assert_file_contains "${sb}/result" 'Already converged.*Current SSH ports: 22, 8022$'
+    assert_eq "${backup}" "$(readlink "${BACKUP_BASE_DIR}/latest")"
+    assert_file_not_contains "${SSHD_CONFIG_FILE}" '^Port 2222$'
+}
+
 test_10_port_conflict_preflight_abort() {
     local sb
     sb="$(mktemp -d "${TMPDIR:-/tmp}/sb10.XXXXXX")"
@@ -1488,6 +1528,8 @@ main() {
     run_test "07. Debian 10 / Ubuntu 18.04 (no Include, Match-block safe)" test_07_legacy_no_include_match_block_safe
     run_test "08. Preserve custom existing port (2200 + 2222 + 8022)" test_08_preserve_custom_existing_port
     run_test "09. Idempotent re-run (clean no-op)" test_09_idempotent_rerun
+    run_test "Default run accepts an existing managed port subset" test_default_preserves_managed_port_subset
+    run_test "Default run accepts a legacy managed port subset" test_default_preserves_legacy_port_subset
     run_test "10. Port conflict pre-flight abort (nginx on 8022)" test_10_port_conflict_preflight_abort
     run_test "11. --dry-run mode (zero filesystem/firewall mutation)" test_11_dry_run_zero_mutation
     run_test "12. Auto-rollback on sshd -t failure" test_12_autorollback_on_sshd_validation_failure
